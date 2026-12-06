@@ -2491,15 +2491,19 @@ static int haptics_stop_fifo_play(struct haptics_chip *chip)
 {
 	int rc;
 	u8 val;
+	bool was_busy = atomic_read(&chip->play.fifo_status.is_busy) != 0;
 
-	if (atomic_read(&chip->play.fifo_status.is_busy) == 0) {
-		dev_dbg(chip->dev, "FIFO playing is not in progress\n");
-		return 0;
-	}
-
+	/*
+	 * PLAY_EN can still be set after a stop races with richtap_playback()
+	 * and clears is_busy first. Leaving that early return in place keeps
+	 * the actuator running until some later effect replaces it.
+	 */
 	rc = haptics_enable_play(chip, false);
 	if (rc < 0)
 		return rc;
+
+	if (!was_busy)
+		return 0;
 
 	/* restore FIFO play rate back to T_LRA */
 	rc = haptics_set_fifo_playrate(chip, T_LRA);
@@ -4961,8 +4965,16 @@ static void richtap_erase_work_proc(struct work_struct *work)
 
 	while (count--) {
 		rc = haptics_get_fifo_fill_status(chip, &fill);
-		if ((rc < 0) || (atomic_read(&chip->play.fifo_status.is_busy) == 0))
+		if ((rc < 0) || (atomic_read(&chip->play.fifo_status.is_busy) == 0)) {
+			/*
+			 * is_busy can already be clear while PLAY_EN is still set.
+			 * Force the actuator off instead of returning it running.
+			 */
+			mutex_lock(&chip->play.lock);
+			haptics_enable_play(chip, false);
+			mutex_unlock(&chip->play.lock);
 			return;
+		}
 		if (fill < 24)
 			break;
 		fill /= 24; //24k play_rate_hz
@@ -5175,7 +5187,12 @@ play_rate:
 		return;
 	}
 
+	/* Same lock as RICHTAP_STOP_MODE so stop cannot land between
+	 * clearing is_busy and turning PLAY_EN back on.
+	 */
+	mutex_lock(&chip->play.lock);
 	ret = richtap_playback(chip, true);
+	mutex_unlock(&chip->play.lock);
 	if (ret < 0)
 		dev_err(chip->dev, "aac RichTap richtap_playback fail, rc=%d\n", ret);
 }
@@ -5257,7 +5274,9 @@ static long richtap_file_unlocked_ioctl(struct file *file, unsigned int cmd, uns
 			break;
 		}
 
+		mutex_lock(&chip->play.lock);
 		ret = richtap_playback(chip, true);
+		mutex_unlock(&chip->play.lock);
 		if (ret < 0)
 			dev_err(chip->dev, "aac RichTap en hpwr_vreg fail, rc=%d\n", ret);
 		schedule_work(&chip->richtap_erase_work);
